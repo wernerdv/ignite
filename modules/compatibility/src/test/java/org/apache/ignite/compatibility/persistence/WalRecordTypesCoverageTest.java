@@ -17,19 +17,31 @@
 
 package org.apache.ignite.compatibility.persistence;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
+import java.util.Collection;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
+import org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.SerializedRecords;
 import org.apache.ignite.configuration.IgniteConfiguration;
+import org.apache.ignite.internal.pagemem.wal.record.DataEntry;
+import org.apache.ignite.internal.pagemem.wal.record.WALRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.junit.Test;
 
+import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.NOT_WRITTEN;
+import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.ORDINAL_ENUMS;
 import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.persistent;
 import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.serializeRecords;
-import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.NOT_WRITTEN;
+import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.IGNITE_PKG;
 
-/** Checks that {@link WalRecordSerializationCompatibilityTest} covers each WAL record type. */
+/** Checks that {@link WalRecordSerializationCompatibilityTest} covers each WAL record type in exactly one way. */
 public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
     /** Types without a record class: no node writes them. */
     private static final Set<RecordType> NO_CLASS = EnumSet.of(
@@ -42,6 +54,9 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
 
     /** Types written only for an encrypted cache: covered by the encryption test. */
     private static final Set<RecordType> ENCRYPTED = EnumSet.of(RecordType.ENCRYPTED_RECORD_V2, RecordType.ENCRYPTED_DATA_RECORD_V3);
+
+    /** Enums reachable from WAL records whose ordinal is not stored in WAL (e.g. {@link RecordType} uses {@link RecordType#index()}). */
+    private static final Set<String> NON_ORDINAL_ENUMS = Set.of(RecordType.class.getName());
 
     /** {@inheritDoc} */
     @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
@@ -68,14 +83,83 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
         super.afterTest();
     }
 
-    /** Each record type has a sample record or is listed here. */
+    /** Each record type belongs to one category, and each enum in a record is either checked by ordinal or excluded. */
     @Test
     public void testAllRecordTypesAreCovered() throws Exception {
-        Map<Integer, byte[]> recs = serializeRecords(startGrid(0)).bytes();
+        Set<RecordType> notWritten = EnumSet.noneOf(RecordType.class);
+
+        for (String name : NOT_WRITTEN)
+            notWritten.add(RecordType.valueOf(name));
+
+        Map<RecordType, Class<? extends WALRecord>> classes = WalSampleRecordsFactory.recordClasses();
+        SerializedRecords serialized = serializeRecords(startGrid(0), classes);
+        Map<Integer, byte[]> recs = serialized.bytes();
 
         for (RecordType type : RecordType.values()) {
+            int categories = (recs.containsKey(type.index()) ? 1 : 0)
+                + (notWritten.contains(type) ? 1 : 0)
+                + (NO_CLASS.contains(type) ? 1 : 0)
+                + (ENCRYPTED.contains(type) ? 1 : 0);
+
             assertTrue("WAL record type is not covered: give it a record class, or list it in this test [type=" + type + ']',
-                recs.containsKey(type.index()) || NOT_WRITTEN.contains(type.name()) || NO_CLASS.contains(type) || ENCRYPTED.contains(type));
+                categories > 0);
+
+            assertEquals("WAL record type is listed in multiple categories (remove a covered type from exclusion sets) [type=" + type + ']',
+                1, categories);
         }
+
+        assertEquals("ORDINAL_ENUMS must all exist in the current version",
+            new TreeSet<>(ORDINAL_ENUMS), serialized.enums().keySet());
+
+        Set<String> remainingEnums = recordEnums(classes.values());
+
+        remainingEnums.removeAll(ORDINAL_ENUMS);
+
+        assertEquals("Unlisted, duplicate, or unused enum exclusion (register ordinal enums in ORDINAL_ENUMS, others in NON_ORDINAL_ENUMS)",
+            new TreeSet<>(NON_ORDINAL_ENUMS), remainingEnums);
+    }
+
+    /** @return Binary names of all enums reachable from {@link DataEntry} and {@code recordClasses}. */
+    private static Set<String> recordEnums(Collection<Class<? extends WALRecord>> recordClasses) {
+        Set<String> enums = new TreeSet<>();
+        Set<Class<?>> visited = new HashSet<>();
+
+        collectEnums(DataEntry.class, visited, enums);
+
+        for (Class<? extends WALRecord> cls : recordClasses)
+            collectEnums(cls, visited, enums);
+
+        return enums;
+    }
+
+    /** Collects binary names of all enums reachable from {@code type}. */
+    private static void collectEnums(Type type, Set<Class<?>> visited, Set<String> enums) {
+        if (type instanceof ParameterizedType paramType) {
+            for (Type arg : paramType.getActualTypeArguments())
+                collectEnums(arg, visited, enums);
+
+            type = paramType.getRawType();
+        }
+
+        if (!(type instanceof Class<?> cls))
+            return;
+
+        if (cls.isArray()) {
+            collectEnums(cls.getComponentType(), visited, enums);
+
+            return;
+        }
+
+        if (cls.isEnum()) {
+            enums.add(cls.getName());
+
+            return;
+        }
+
+        if (Modifier.isAbstract(cls.getModifiers()) || !cls.getName().startsWith(IGNITE_PKG) || !visited.add(cls))
+            return;
+
+        for (Field fld : WalSampleRecordsFactory.instanceFields(cls))
+            collectEnums(fld.getGenericType(), visited, enums);
     }
 }
