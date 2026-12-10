@@ -25,8 +25,8 @@ import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.junit.Test;
 
+import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.logSampleRecords;
 import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.persistent;
-import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.serializeRecords;
 import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.NOT_WRITTEN;
 
 /** Checks that {@link WalRecordSerializationCompatibilityTest} covers each WAL record type. */
@@ -68,14 +68,21 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
         super.afterTest();
     }
 
-    /** Each record type has a sample record or is listed here. */
+    /** Each record type is logged and read back, or is listed here. */
     @Test
     public void testAllRecordTypesAreCovered() throws Exception {
-        Map<Integer, byte[]> recs = serializeRecords(startGrid(0)).bytes();
+        Map<String, Map<String, String>> logged = logSampleRecords(startGrid(0));
 
         for (RecordType type : RecordType.values()) {
+            boolean covered = type == RecordType.HEADER_RECORD
+                || type == RecordType.SWITCH_SEGMENT_RECORD
+                || logged.containsKey(type.name());
+
+            assertFalse("Covered WAL record type is also listed as excluded [type=" + type + ']',
+                covered && (NOT_WRITTEN.contains(type.name()) || NO_CLASS.contains(type) || ENCRYPTED.contains(type)));
+
             assertTrue("WAL record type is not covered: give it a record class, or list it in this test [type=" + type + ']',
-                recs.containsKey(type.index()) || NOT_WRITTEN.contains(type.name()) || NO_CLASS.contains(type) || ENCRYPTED.contains(type));
+                covered || NOT_WRITTEN.contains(type.name()) || NO_CLASS.contains(type) || ENCRYPTED.contains(type));
         }
     }
 }
